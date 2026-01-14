@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+UserFinder - поиск профилей по нику в стиле NVERTI Tools
+"""
+import sys
+import os
+import json
+import time
+import random
+import hashlib
+import threading
+import pickle
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
+from bs4 import BeautifulSoup
+
+# --- Настройки ---
+DB_DEFAULT = "my_sites.json"
+REPORT_DIR = Path("report")
+REQUEST_TIMEOUT = 10
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+MAX_WORKERS = 8
+SLEEP_MIN = 0.02
+SLEEP_MAX = 0.1
+
+COLOR_CODE = {
+    "RESET": "\033[0m", "GREEN": "\033[32m", "YELLOW": "\033[93m", 
+    "RED": "\033[31m", "CYAN": "\033[36m", "BOLD": "\033[01m"
+}
+
+_lock = threading.Lock()
+
+def print_status(message, color="CYAN"):
+    print(f'{COLOR_CODE[color]}[~] {message}{COLOR_CODE["RESET"]}')
+
+def print_success(message):
+    print(f'{COLOR_CODE["GREEN"]}[+] {message}{COLOR_CODE["RESET"]}')
+
+def print_error(message):
+    print(f'{COLOR_CODE["RED"]}[!] {message}{COLOR_CODE["RESET"]}')
+
+def print_info(message):
+    print(f'{COLOR_CODE["CYAN"]}[*] {message}{COLOR_CODE["RESET"]}')
+
+def short_hash(s: str, length: int = 6) -> str:
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()[:length]
+
+def shorten_url(url: str, max_length: int = 50) -> str:
+    if len(url) <= max_length:
+        return url
+    parsed = urlparse(url)
+    domain = parsed.netloc
+    path = parsed.path
+    if len(domain) + len(path) > max_length:
+        if len(path) > 20:
+            path = path[:15] + "..."
+    shortened = domain + path
+    if len(shortened) > max_length:
+        shortened = shortened[:max_length-3] + "..."
+    return shortened
+
+def load_sites(path: str):
+    p = Path(path)
+    if not p.exists():
+        print_error(f"База сайтов не найдена: {path}")
+        sys.exit(1)
+    try:
+        with p.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print_error(f"Ошибка чтения базы сайтов: {e}")
+        sys.exit(1)
+    
+    sites = []
+    for item in data:
+        if isinstance(item, dict) and "url" in item:
+            name = item.get("name") or item.get("site") or item["url"]
+            sites.append({"name": name, "url": item["url"]})
+    return sites
+
+def build_url(template: str, username: str) -> str:
+    return template.replace("{username}", username).replace("{user}", username)
+
+def safe_get(url: str):
+    headers = {"User-Agent": USER_AGENT}
+    try:
+        r = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+        return r
+    except requests.RequestException:
+        return None
+
+def make_absolute(link: str, base: str) -> str:
+    if not link:
+        return None
+    link = link.strip()
+    if link.startswith("//"):
+        return "https:" + link
+    parsed = urlparse(link)
+    if parsed.scheme:
+        return link
+    if base:
+        return urljoin(base, link)
+    return link
+
+def extract_avatar_title(resp, base_url: str = None):
+    if resp is None or resp.status_code != 200:
+        return None, None
+    try:
+        soup = BeautifulSoup(resp.text, "html.parser")
+    except Exception:
+        return None, None
+
+    title = None
+    if soup.title and soup.title.string:
+        title = soup.title.string.strip()
+
+    # Поиск аватарки
+    og = soup.find("meta", property="og:image")
+    if og and og.get("content"):
+        return make_absolute(og.get("content"), base_url), title
+
+    tw = soup.find("meta", attrs={"name": "twitter:image"})
+    if tw and tw.get("content"):
+        return make_absolute(tw.get("content"), base_url), title
+
+    link = soup.find("link", rel="image_src")
+    if link and link.get("href"):
+        return make_absolute(link.get("href"), base_url), title
+
+    # Поиск по классам аватарок
+    sel = soup.select("img.avatar, img.profile-picture, img.profile_pic, img._avatar, img.avatar__img")
+    if sel:
+        src = sel[0].get("src") or sel[0].get("data-src")
+        if src:
+            return make_absolute(src, base_url), title
+
+    # Поиск по первым изображениям
+    imgs = soup.find_all("img")
+    for im in imgs[:10]:
+        src = im.get("src") or im.get("data-src")
+        if not src:
+            continue
+        w = im.get("width")
+        h = im.get("height")
+        try:
+            if w and h and (int(w) <= 400 and int(h) <= 400):
+                return make_absolute(src, base_url), title
+        except Exception:
+            return make_absolute(src, base_url), title
+
+    return None, title
+
+def score_match(resp, username: str, avatar: str) -> float:
+    s = 0.0
+    if resp is None:
+        return 0.0
+    if resp.status_code == 200:
+        s += 0.5
+    try:
+        txt = (resp.text or "").lower()
+    except Exception:
+        txt = ""
+    if username.lower() in txt:
+        s += 0.35
+    if avatar:
+        s += 0.15
+    return min(1.0, s)
+
+def worker_check(site: dict, username: str, idx: int, total: int, progress_counter: list) -> dict:
+    name = site.get("name")
+    url_template = site.get("url")
+    url = build_url(url_template, username)
+    resp = safe_get(url)
+    avatar, title = extract_avatar_title(resp, base_url=url)
+    score = score_match(resp, username, avatar)
+
+    with _lock:
+        progress_counter[0] += 1
+        if progress_counter[0] % 10 == 0:
+            print_status(f"Проверено {progress_counter[0]}/{total} сайтов...")
+        
+        if resp and resp.status_code == 200 and score > 0.5:
+            short_url = shorten_url(url, 45)
+            print_success(f"{name}: {short_url}")
+
+    return {
+        "site": name,
+        "url": url,
+        "status": resp.status_code if resp else None,
+        "title": title,
+        "avatar": avatar,
+        "score": score
+    }
+
+def save_temp_data(username: str, results: list):
+    """Сохраняет временные данные для визуализатора"""
+    REPORT_DIR.mkdir(exist_ok=True)
+    temp_file = REPORT_DIR / f".{username}_temp.dat"
+    data = {
+        "username": username,
+        "results": results,
+        "timestamp": time.time()
+    }
+    with temp_file.open("wb") as f:
+        pickle.dump(data, f)
+    return temp_file
+
+def run_username_search(username: str, db_path: str = "my_sites.json"):
+    """Основная функция поиска по нику"""
+    username = username.strip()
+    
+    print_info(f"Цель: {username}")
+    print_info("Загрузка базы сайтов...")
+    
+    sites = load_sites(db_path)
+    total = len(sites)
+    
+    print_success(f"Загружено {total} сайтов")
+    print_info("Запуск поиска профилей...")
+    
+    REPORT_DIR.mkdir(exist_ok=True)
+    results = [None] * total
+    
+    start_time = time.time()
+    progress_counter = [0]
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futures = {ex.submit(worker_check, site, username, i, total, progress_counter): i 
+                  for i, site in enumerate(sites)}
+        
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            try:
+                res = fut.result()
+            except Exception:
+                res = {"site": sites[idx]["name"], "url": build_url(sites[idx]["url"], username),
+                       "status": None, "title": None, "avatar": None, "score": 0.0}
+            results[idx] = res
+            time.sleep(random.uniform(SLEEP_MIN, SLEEP_MAX))
+
+    # Сохраняем данные для визуализатора
+    temp_file = save_temp_data(username, results)
+    print_success(f"Временные данные сохранены: {temp_file}")
+
+    total_time = time.time() - start_time
+    found_count = sum(1 for r in results if r.get("score", 0.0) >= 0.5)
+    
+    print_success(f"Поиск завершен! Найдено: {found_count}/{total} профилей")
+    print_info(f"Время выполнения: {total_time:.1f} сек")
+    
+    return results
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("Использование: python userfinder.py <username>")
+        sys.exit(1)
+    
+    username = sys.argv[1]
+    run_username_search(username)
